@@ -211,7 +211,11 @@ class Client:
 
     async def fetch_energy_report(self, device) -> Optional[Dict[Any, Any]]:
         """Fetch energy report containing today and 1-2 days from the past.
-        If the request returns 403, then ignore it"""
+
+        The report is optional data. If the request returns 403 or a server
+        error, ignore it: MELCloud answers 500 for devices without an energy
+        report, such as Lossnay ERV units.
+        """
         device_id = device.device_id
         from_str = (datetime.today() - timedelta(days=2)).strftime("%Y-%m-%d")
         to_str = (datetime.today() + timedelta(days=2)).strftime("%Y-%m-%d")
@@ -236,7 +240,7 @@ class Client:
                     return data
                 return None
         except ClientResponseError as e:
-            if e.status == 403:
+            if e.status == 403 or e.status >= 500:
                 return None
             raise
 
