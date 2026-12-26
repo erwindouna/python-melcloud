@@ -47,8 +47,8 @@ class Device(ABC):
         self._client = client
 
         self._set_debounce = set_debounce
-        self._set_event = asyncio.Event()
         self._write_task: Optional[asyncio.Future[None]] = None
+        self._write_result: Optional[asyncio.Future[None]] = None
         self._pending_writes: Dict[str, Any] = {}
 
     def get_device_prop(self, name: str) -> Optional[Any]:
@@ -102,22 +102,50 @@ class Device(ABC):
             self._device_units = await self._client.fetch_device_units(self)
 
     async def set(self, properties: Dict[str, Any]):
-        """Schedule property write to MELCloud."""
-        if self._write_task is not None:
-            self._write_task.cancel()
+        """Schedule property write to MELCloud.
 
+        Calls within the debounce interval are merged into one request, and a
+        call during a request replaces it and sends its writes again. All these
+        callers wait for the last request and get its error if it fails.
+        """
         for k, value in properties.items():
             if k == PROPERTY_POWER:
                 continue
             self.apply_write({}, k, value)
 
+        if self._write_task is not None:
+            self._write_task.cancel()
+
         self._pending_writes.update(properties)
 
-        self._write_task = asyncio.ensure_future(self._write())
-        await self._set_event.wait()
+        if self._write_result is None:
+            self._write_result = asyncio.get_running_loop().create_future()
+        result = self._write_result
 
-    async def _write(self):
-        await asyncio.sleep(self._set_debounce.total_seconds())
+        self._write_task = asyncio.ensure_future(self._write(result))
+        # Shielded, so that cancelling one caller does not affect the others.
+        await asyncio.shield(result)
+
+    async def _write(self, result: "asyncio.Future[None]"):
+        try:
+            await asyncio.sleep(self._set_debounce.total_seconds())
+            new_state = await self._client.set_device_state(self._state_to_write())
+        except asyncio.CancelledError:
+            if self._finish_write():
+                result.cancel()
+            raise
+        # The error belongs to the callers, whatever it is.
+        # pylint: disable-next=broad-exception-caught
+        except Exception as ex:  # noqa: BLE001
+            if self._finish_write():
+                result.set_exception(ex)
+        else:
+            if self._finish_write():
+                self._state = new_state
+                result.set_result(None)
+
+    def _state_to_write(self) -> Dict[str, Any]:
+        """Return a copy of the state with the pending writes applied."""
         new_state = self._state.copy()
 
         for k, value in self._pending_writes.items():
@@ -130,10 +158,15 @@ class Device(ABC):
         if new_state[EFFECTIVE_FLAGS] != 0:
             new_state.update({HAS_PENDING_COMMAND: True})
 
+        return new_state
+
+    def _finish_write(self) -> bool:
+        """Forget the pending writes, unless a newer set() has taken them over."""
+        if self._write_task is not asyncio.current_task():
+            return False
         self._pending_writes = {}
-        self._state = await self._client.set_device_state(new_state)
-        self._set_event.set()
-        self._set_event.clear()
+        self._write_result = None
+        return True
 
     @property
     def name(self) -> str:
