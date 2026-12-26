@@ -104,8 +104,9 @@ class Device(ABC):
     async def set(self, properties: Dict[str, Any]):
         """Schedule property write to MELCloud.
 
-        Calls within the debounce interval are merged into one request. Every
-        merged caller waits for that request and gets its error if it fails.
+        Calls within the debounce interval are merged into one request, and a
+        call during a request replaces it and sends its writes again. All these
+        callers wait for the last request and get its error if it fails.
         """
         for k, value in properties.items():
             if k == PROPERTY_POWER:
@@ -126,38 +127,46 @@ class Device(ABC):
         await asyncio.shield(result)
 
     async def _write(self, result: "asyncio.Future[None]"):
-        await asyncio.sleep(self._set_debounce.total_seconds())
-        writes = self._pending_writes
-        self._pending_writes = {}
-
         try:
-            new_state = self._state.copy()
-
-            for k, value in writes.items():
-                if k == PROPERTY_POWER:
-                    new_state["Power"] = value
-                    new_state[EFFECTIVE_FLAGS] = (
-                        new_state.get(EFFECTIVE_FLAGS, 0) | 0x01
-                    )
-                else:
-                    self.apply_write(new_state, k, value)
-
-            if new_state[EFFECTIVE_FLAGS] != 0:
-                new_state.update({HAS_PENDING_COMMAND: True})
-
-            self._state = await self._client.set_device_state(new_state)
+            await asyncio.sleep(self._set_debounce.total_seconds())
+            new_state = await self._client.set_device_state(self._state_to_write())
         except asyncio.CancelledError:
-            # A newer set() replaced this request and sends its writes as well.
-            self._pending_writes = {**writes, **self._pending_writes}
+            if self._finish_write():
+                result.cancel()
             raise
         # The error belongs to the callers, whatever it is.
         # pylint: disable-next=broad-exception-caught
         except Exception as ex:  # noqa: BLE001
-            self._write_result = None
-            result.set_exception(ex)
+            if self._finish_write():
+                result.set_exception(ex)
         else:
-            self._write_result = None
-            result.set_result(None)
+            if self._finish_write():
+                self._state = new_state
+                result.set_result(None)
+
+    def _state_to_write(self) -> Dict[str, Any]:
+        """Return a copy of the state with the pending writes applied."""
+        new_state = self._state.copy()
+
+        for k, value in self._pending_writes.items():
+            if k == PROPERTY_POWER:
+                new_state["Power"] = value
+                new_state[EFFECTIVE_FLAGS] = new_state.get(EFFECTIVE_FLAGS, 0) | 0x01
+            else:
+                self.apply_write(new_state, k, value)
+
+        if new_state[EFFECTIVE_FLAGS] != 0:
+            new_state.update({HAS_PENDING_COMMAND: True})
+
+        return new_state
+
+    def _finish_write(self) -> bool:
+        """Forget the pending writes, unless a newer set() has taken them over."""
+        if self._write_task is not asyncio.current_task():
+            return False
+        self._pending_writes = {}
+        self._write_result = None
+        return True
 
     @property
     def name(self) -> str:
